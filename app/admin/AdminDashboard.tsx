@@ -397,7 +397,7 @@ export function AdminDashboard() {
   const [savingPublication, setSavingPublication] = useState(false);
   const [savingBook, setSavingBook] = useState(false);
   const [savingStockPublication, setSavingStockPublication] = useState("");
-  const [activeSection, setActiveSection] = useState<"dashboard" | "catalogue" | "orders" | "customers" | "stock" | "expenses" | "support">("dashboard");
+  const [activeSection, setActiveSection] = useState<"dashboard" | "catalogue" | "orders" | "customers" | "debt" | "stock" | "expenses" | "support">("dashboard");
   const [ordersView, setOrdersView] = useState<"all" | "customer" | "manual" | "returns">("all");
   const [orders, setOrders] = useState<AdminOrder[]>([]);
   const [customers, setCustomers] = useState<AdminCustomer[]>([]);
@@ -468,6 +468,29 @@ export function AdminDashboard() {
   const [loadingSupportTickets, setLoadingSupportTickets] = useState(false);
   const [creditRequests, setCreditRequests] = useState<AdminCreditRequest[]>([]);
   const [workflowSchemaReady, setWorkflowSchemaReady] = useState(false);
+  const [debtData, setDebtData] = useState<{
+    customers: Array<{ id: string; name: string; email: string | null; phone: string }>;
+    debts: Array<Record<string, unknown>>;
+    repayments: Array<Record<string, unknown>>;
+    allocations: Array<Record<string, unknown>>;
+    totalOutstanding: number;
+  }>({ customers: [], debts: [], repayments: [], allocations: [], totalOutstanding: 0 });
+  const [debtDataLoaded, setDebtDataLoaded] = useState(false);
+  const [debtCustomerId, setDebtCustomerId] = useState("");
+  const [repaymentAmount, setRepaymentAmount] = useState("");
+  const [repaymentMethod, setRepaymentMethod] = useState<"cash" | "momo" | "bank_transfer" | "credit_adjustment">("cash");
+  const [repaymentReference, setRepaymentReference] = useState("");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importPreview, setImportPreview] = useState<Array<Record<string, unknown>> | null>(null);
+  const [importBatchId, setImportBatchId] = useState("");
+  const [debtOriginYear, setDebtOriginYear] = useState("2026");
+  const [debtInvoiceNumber, setDebtInvoiceNumber] = useState("");
+  const [debtSource, setDebtSource] = useState("Historical debt");
+  const [debtOriginalAmount, setDebtOriginalAmount] = useState("");
+  const [debtDate, setDebtDate] = useState("");
+  const [debtNotes, setDebtNotes] = useState("");
+  const [repaymentNotes, setRepaymentNotes] = useState("");
+  const [savingDebt, setSavingDebt] = useState(false);
   const manualOrderTotals = calculateOrderTotals(
     manualOrderItems.map((item) => ({
       quantity: item.quantity,
@@ -1191,6 +1214,163 @@ export function AdminDashboard() {
     }
   };
 
+  const loadDebtData = useCallback(async () => {
+    setError("");
+    try {
+      const response = await fetch("/api/admin/customer-debt", { cache: "no-store" });
+      if (!response.ok) throw new Error(await readError(response));
+      const data = (await response.json()) as typeof debtData;
+      setDebtData(data);
+      setDebtDataLoaded(true);
+    } catch (loadError) {
+      setDebtDataLoaded(false);
+      setError(loadError instanceof Error ? loadError.message : "Could not load customer debts.");
+    }
+  }, []);
+
+  const handleAddDebt = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    setSavingDebt(true);
+    try {
+      const response = await fetch("/api/admin/customer-debt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "debt",
+          customerId: debtCustomerId,
+          originYear: Number(debtOriginYear),
+          invoiceNumber: debtInvoiceNumber,
+          source: debtSource,
+          originalAmount: Number(debtOriginalAmount),
+          debtDate: debtDate || null,
+          notes: debtNotes,
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      setDebtInvoiceNumber("");
+      setDebtOriginalAmount("");
+      setDebtDate("");
+      setDebtNotes("");
+      setDebtDataLoaded(false);
+      await loadDebtData();
+      setMessage("Historical debt added.");
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "Could not add the debt.");
+    } finally {
+      setSavingDebt(false);
+    }
+  };
+
+  const handleRecordRepayment = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    setSavingDebt(true);
+    try {
+      const amount = Number(repaymentAmount);
+      if (!debtCustomerId) throw new Error("Choose a customer.");
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error("Enter a repayment amount greater than zero.");
+
+      const allocations: Array<{ debtId: string; amount: number }> = [];
+      let remaining = amount;
+      for (const debt of debtData.debts
+        .filter((item) => item.customer_id === debtCustomerId && (item.status === "unpaid" || item.status === "part_paid"))
+        .sort((a, b) => Number(a.origin_year) - Number(b.origin_year))) {
+        const balance = Number(debt.remaining_balance);
+        if (remaining <= 0 || balance <= 0) continue;
+        const allocation = Math.min(remaining, balance);
+        allocations.push({ debtId: String(debt.id), amount: allocation });
+        remaining = Math.round((remaining - allocation) * 100) / 100;
+      }
+      if (remaining > 0) throw new Error("The repayment exceeds the customer's outstanding balance.");
+
+      const response = await fetch("/api/admin/customer-debt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "repayment",
+          customerId: debtCustomerId,
+          amount,
+          paymentMethod: repaymentMethod,
+          reference: repaymentReference,
+          notes: repaymentNotes,
+          allocations,
+        }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      setRepaymentAmount("");
+      setRepaymentReference("");
+      setRepaymentNotes("");
+      setDebtDataLoaded(false);
+      await loadDebtData();
+      setMessage("Repayment recorded and allocated to oldest debts.");
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "Could not record the repayment.");
+    } finally {
+      setSavingDebt(false);
+    }
+  };
+
+  const handleImportPreview = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    if (!importFile) {
+      setError("Choose a CSV or Excel file.");
+      return;
+    }
+    setSavingDebt(true);
+    try {
+      const form = new FormData();
+      form.set("file", importFile);
+      const response = await fetch("/api/admin/customer-import", { method: "POST", body: form });
+      if (!response.ok) throw new Error(await readError(response));
+      const data = await response.json() as {
+        batchId: string;
+        preview: Array<Record<string, unknown>>;
+        duplicateRows: number;
+        totalRows: number;
+      };
+      setImportBatchId(data.batchId);
+      setImportPreview(data.preview);
+      setMessage(`${data.totalRows} rows loaded; ${data.duplicateRows} possible duplicate(s) require review.`);
+    } catch (importError) {
+      setError(importError instanceof Error ? importError.message : "Could not preview the import.");
+    } finally {
+      setSavingDebt(false);
+    }
+  };
+
+  const handleImportCommit = async () => {
+    setError("");
+    setMessage("");
+    if (!importBatchId || !importPreview) return;
+    setSavingDebt(true);
+    try {
+      const approvedRowIds = importPreview
+        .filter((row) => row.status !== "duplicate")
+        .map((row) => String(row.id ?? ""));
+      const response = await fetch("/api/admin/customer-import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId: importBatchId, approvedRowIds }),
+      });
+      if (!response.ok) throw new Error(await readError(response));
+      const data = await response.json() as { importedRows: number };
+      setImportPreview(null);
+      setImportBatchId("");
+      setImportFile(null);
+      setDebtDataLoaded(false);
+      await loadDebtData();
+      setMessage(`${data.importedRows} customer row(s) imported.`);
+    } catch (importError) {
+      setError(importError instanceof Error ? importError.message : "Could not complete the import.");
+    } finally {
+      setSavingDebt(false);
+    }
+  };
   const refreshSupportTickets = async () => {
     setLoadingSupportTickets(true);
     setError("");
@@ -1541,7 +1721,7 @@ export function AdminDashboard() {
       </div>
 
       <nav className="admin-tabs" aria-label="Administration sections">
-        {([["dashboard", "Dashboard"], ["catalogue", "Catalogue"], ["orders", "Orders"], ["customers", "Customers"], ["stock", "Stock"], ["expenses", "Money"], ["support", "Support"]] as const).map(([id, label]) => (
+        {([["dashboard", "Dashboard"], ["catalogue", "Catalogue"], ["orders", "Orders"], ["customers", "Customers"], ["debt", "Debts"], ["stock", "Stock"], ["expenses", "Money"], ["support", "Support"]] as const).map(([id, label]) => (
           <button
             key={id}
             type="button"
@@ -1549,6 +1729,7 @@ export function AdminDashboard() {
             onClick={() => {
               setActiveSection(id);
               if (id === "support") void refreshSupportTickets();
+              if (id === "debt" && !debtDataLoaded) void loadDebtData();
             }}
           >
             {label}
@@ -2550,6 +2731,131 @@ export function AdminDashboard() {
             </>
           )}
         </section>
+      )}
+
+      {activeSection === "debt" && (
+        <>
+          <section className="panel">
+            <div className="admin-dashboard__heading">
+              <div>
+                <h3>Customer debt and repayments</h3>
+                <p>Review outstanding balances and record repayments against the oldest debts first.</p>
+              </div>
+              <button className="inline-button" type="button" onClick={() => void loadDebtData()} disabled={!debtDataLoaded && savingDebt}>
+                Refresh
+              </button>
+            </div>
+            <div className="stock-summary">
+              <div className="summary-card"><span>Total outstanding</span><strong>GHS {debtData.totalOutstanding.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></div>
+              <div className="summary-card"><span>Customers with debt records</span><strong>{new Set(debtData.debts.map((debt) => String(debt.customer_id))).size}</strong></div>
+              <div className="summary-card"><span>Repayment records</span><strong>{debtData.repayments.length}</strong></div>
+            </div>
+            {!debtDataLoaded && <p>Loading customer debt records...</p>}
+          </section>
+
+          <section className="panel">
+            <h3>Add historical debt</h3>
+            <form className="admin-form" onSubmit={(event) => void handleAddDebt(event)}>
+              <label>
+                Customer
+                <select value={debtCustomerId} onChange={(event) => setDebtCustomerId(event.target.value)} required>
+                  <option value="">Choose a customer</option>
+                  {debtData.customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
+                </select>
+              </label>
+              <label>Origin year<input type="number" min="2020" max="2100" value={debtOriginYear} onChange={(event) => setDebtOriginYear(event.target.value)} required /></label>
+              <label>Original amount<input type="number" min="0.01" step="0.01" value={debtOriginalAmount} onChange={(event) => setDebtOriginalAmount(event.target.value)} required /></label>
+              <label>Invoice number (optional)<input value={debtInvoiceNumber} onChange={(event) => setDebtInvoiceNumber(event.target.value)} /></label>
+              <label>Source<input value={debtSource} onChange={(event) => setDebtSource(event.target.value)} /></label>
+              <label>Debt date (optional)<input type="date" value={debtDate} onChange={(event) => setDebtDate(event.target.value)} /></label>
+              <label>Notes<textarea value={debtNotes} onChange={(event) => setDebtNotes(event.target.value)} /></label>
+              <button className="primary-button" type="submit" disabled={savingDebt || !debtDataLoaded}>Save debt</button>
+            </form>
+          </section>
+
+          <section className="panel">
+            <h3>Record repayment</h3>
+            <form className="admin-form" onSubmit={(event) => void handleRecordRepayment(event)}>
+              <label>
+                Customer
+                <select value={debtCustomerId} onChange={(event) => setDebtCustomerId(event.target.value)} required>
+                  <option value="">Choose a customer</option>
+                  {debtData.customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.name}</option>)}
+                </select>
+              </label>
+              <label>Amount received<input type="number" min="0.01" step="0.01" value={repaymentAmount} onChange={(event) => setRepaymentAmount(event.target.value)} required /></label>
+              <label>
+                Payment method
+                <select value={repaymentMethod} onChange={(event) => setRepaymentMethod(event.target.value as typeof repaymentMethod)}>
+                  <option value="cash">Cash</option>
+                  <option value="momo">Mobile money</option>
+                  <option value="bank_transfer">Bank transfer</option>
+                  <option value="credit_adjustment">Credit adjustment</option>
+                </select>
+              </label>
+              <label>Reference (optional)<input value={repaymentReference} onChange={(event) => setRepaymentReference(event.target.value)} /></label>
+              <label>Notes<textarea value={repaymentNotes} onChange={(event) => setRepaymentNotes(event.target.value)} /></label>
+              <button className="primary-button" type="submit" disabled={savingDebt || !debtDataLoaded}>Record repayment</button>
+            </form>
+          </section>
+
+          <section className="panel">
+            <h3>Outstanding debt ledger</h3>
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead><tr><th>Customer</th><th>Year</th><th>Invoice / source</th><th>Original</th><th>Balance</th><th>Status</th></tr></thead>
+                <tbody>
+                  {debtData.debts.map((debt) => {
+                    const customer = debtData.customers.find((item) => item.id === debt.customer_id);
+                    return (
+                      <tr key={String(debt.id)}>
+                        <td>{customer?.name ?? "Unknown customer"}</td>
+                        <td>{String(debt.origin_year)}</td>
+                        <td>{String(debt.invoice_number || debt.source || "-")}</td>
+                        <td>GHS {Number(debt.original_amount).toFixed(2)}</td>
+                        <td>GHS {Number(debt.remaining_balance).toFixed(2)}</td>
+                        <td>{String(debt.status).replaceAll("_", " ")}</td>
+                      </tr>
+                    );
+                  })}
+                  {debtData.debts.length === 0 && <tr><td colSpan={6}>No debt records.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="panel">
+            <h3>Import historical customers and debts</h3>
+            <form className="admin-form" onSubmit={(event) => void handleImportPreview(event)}>
+              <label>CSV or Excel file<input type="file" accept=".csv,.xls,.xlsx" onChange={(event) => setImportFile(event.target.files?.[0] ?? null)} /></label>
+              <button className="primary-button" type="submit" disabled={savingDebt || !importFile}>Preview import</button>
+            </form>
+            {importPreview && (
+              <>
+                <div className="admin-table-wrap">
+                  <table className="admin-table">
+                    <thead><tr><th>Row</th><th>Customer</th><th>External ID</th><th>Phone</th><th>Debts</th><th>Review status</th></tr></thead>
+                    <tbody>
+                      {importPreview.map((row) => (
+                        <tr key={String(row.id)}>
+                          <td>{String(row.rowNumber)}</td>
+                          <td>{String(row.name)}</td>
+                          <td>{String(row.externalCustomerId || "-")}</td>
+                          <td>{String(row.phone || "-")}</td>
+                          <td>{Array.isArray(row.debts) ? row.debts.length : 0}</td>
+                          <td>{String(row.status)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <button className="primary-button" type="button" onClick={() => void handleImportCommit()} disabled={savingDebt}>
+                  Import non-duplicate rows
+                </button>
+              </>
+            )}
+          </section>
+        </>
       )}
 
       {activeSection === "stock" && (
